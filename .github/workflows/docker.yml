@@ -1,0 +1,282 @@
+# CSES Cloud V3 · 容器镜像流水线（GHCR + Docker Hub）
+#
+# 触发：
+#   - push 到 V3 / CSES-Cloud-V3 分支  → 构建并推送（含 latest）
+#   - push 标签 v*                     → 构建并推送（含版本号 / 次版本号 / latest）
+#   - pull_request                     → 只构建 amd64 并做容器冒烟，不推送
+#   - workflow_dispatch                → 手动构建并推送当前 ref
+#
+# 镜像命名空间（默认 = 上游仓库 SmartTeachCN）：
+#   GHCR      ghcr.io/smartteachcn/csescloud
+#   Docker Hub docker.io/<DOCKERHUB_USERNAME>/csescloud（可选）
+# 说明：
+#   - GHCR 命名空间由仓库变量 vars.GHCR_OWNER 覆盖（缺省 smartteachcn）；
+#   - 在上游仓库运行时用内置 GITHUB_TOKEN 即可推送；
+#   - 在 fork 上运行时默认命名空间与自身属主不一致，需配 Secrets.GHCR_TOKEN
+#     （带 write:packages 的 PAT）才能推到上游命名空间；缺省则自动回退到
+#     ghcr.io/<fork 属主>/csescloud，并在日志与摘要里给出告警。
+#   - Docker Hub 需要 Secrets：DOCKERHUB_USERNAME、DOCKERHUB_TOKEN，未配置则跳过。
+#
+# 标签策略（docker/metadata-action）：
+#   latest            默认分支 / v* 标签
+#   <branch>          分支名
+#   sha-<短哈希>       每次 push
+#   1.2.3 / 1.2 / 1   语义化版本（标签形如 v1.2.3）
+#   pr-<num>          仅 PR 构建用，不推送
+name: Docker
+
+on:
+  push:
+    branches:
+      - V3
+      - CSES-Cloud-V3
+    tags:
+      - 'v*'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write      # 推送 GHCR
+  id-token: write      # provenance 证明（可选）
+
+concurrency:
+  group: docker-${{ github.workflow }}-${{ github.ref }}
+  # PR 的新提交可以取消旧构建；分支/标签的推送不取消，避免镜像只推了一半
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  IMAGE_NAME: csescloud
+  # 镜像命名空间：默认上游仓库 SmartTeachCN，fork 可用仓库变量 GHCR_OWNER 覆盖
+  GHCR_OWNER: ${{ vars.GHCR_OWNER || 'smartteachcn' }}
+
+jobs:
+  # ── 1. 镜像冒烟：真正 build 出 amd64 镜像、起容器、打健康检查 ──
+  # 先冒烟再推送，避免把「能构建但跑不起来」的镜像推到 GHCR / Docker Hub。
+  smoke:
+    name: 构建并冒烟
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 生成构建时间
+        id: buildmeta
+        run: echo "build_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
+      - name: 准备 Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: 构建 amd64 镜像（不推送，加载到本地）
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: cses-cloud:smoke
+          build-args: |
+            VERSION=smoke
+            REVISION=${{ github.sha }}
+            BUILD_DATE=${{ steps.buildmeta.outputs.build_date }}
+          cache-from: type=gha,scope=cses-cloud
+          cache-to: type=gha,mode=max,scope=cses-cloud
+
+      - name: 启动容器并等待健康检查
+        run: |
+          set -euo pipefail
+          docker run -d --name cses-smoke -p 8000:8000 \
+            -e TEMP_ADMIN_PASSWORD_HASH='' \
+            cses-cloud:smoke
+
+          ok=0
+          for i in $(seq 1 40); do
+            if curl -fsS --max-time 3 http://127.0.0.1:8000/api/system/health > /tmp/health.json 2>/dev/null; then
+              ok=1
+              break
+            fi
+            sleep 2
+          done
+
+          echo "--- 容器日志 ---"
+          docker logs cses-smoke || true
+          echo "--- 容器状态 ---"
+          docker inspect -f 'status={{.State.Status}} exit={{.State.ExitCode}}' cses-smoke || true
+
+          if [ "${ok}" != "1" ]; then
+            echo "::error::容器 80 秒内未通过 /api/system/health 健康检查"
+            exit 1
+          fi
+
+          echo "--- 健康检查响应 ---"
+          cat /tmp/health.json
+          echo
+          # 校验返回体确实是本服务（避免反代 / 占位页误判）
+          node -e "
+            const j = JSON.parse(require('fs').readFileSync('/tmp/health.json', 'utf8'));
+            if (!j || j.code !== 0 || !j.data || j.data.service !== 'cses-cloud') {
+              console.error('健康检查返回体不符合预期:', JSON.stringify(j));
+              process.exit(1);
+            }
+          "
+          # 首页应返回 SPA 入口
+          curl -fsS --max-time 5 http://127.0.0.1:8000/ | grep -q '<div id="app"'
+
+      - name: 冒烟结果写入摘要
+        if: always()
+        run: |
+          {
+            echo "### 镜像冒烟"
+            echo ""
+            echo '```json'
+            cat /tmp/health.json 2>/dev/null || echo "无健康检查响应"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 清理容器
+        if: always()
+        run: docker rm -f cses-smoke 2>/dev/null || true
+
+  # ── 2. 推送：多架构构建 + 推送 GHCR（可选 Docker Hub） ──
+  publish:
+    name: 推送镜像
+    needs: smoke
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    # 用 job 级 env 承接 Secret：step 的 if 里 env 上下文一定可用，
+    # 未配置的凭据对应的步骤会自动跳过。
+    env:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+      GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 生成构建时间
+        id: buildmeta
+        run: echo "build_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
+      - name: 计算镜像仓库列表
+        id: repos
+        run: |
+          set -euo pipefail
+          want_owner="$(echo "${GHCR_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          repo_owner="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+
+          ghcr_owner="${want_owner}"
+          use_pat="false"
+          if [ "${want_owner}" != "${repo_owner}" ]; then
+            if [ -n "${GHCR_TOKEN:-}" ]; then
+              # 跨命名空间推送：需要一个对该命名空间有 write:packages 权限的 PAT
+              use_pat="true"
+            else
+              echo "::warning::默认镜像命名空间 ${want_owner} 与当前仓库属主 ${repo_owner} 不一致，且未配置 Secrets.GHCR_TOKEN；本次回退到 ghcr.io/${repo_owner}"
+              ghcr_owner="${repo_owner}"
+            fi
+          fi
+
+          {
+            echo "images<<__IMAGES__"
+            echo "ghcr.io/${ghcr_owner}/${IMAGE_NAME}"
+            if [ -n "${DOCKERHUB_USERNAME:-}" ] && [ -n "${DOCKERHUB_TOKEN:-}" ]; then
+              echo "$(echo "${DOCKERHUB_USERNAME}" | tr '[:upper:]' '[:lower:]')/${IMAGE_NAME}"
+            fi
+            echo "__IMAGES__"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "ghcr_owner=${ghcr_owner}" >> "$GITHUB_OUTPUT"
+          echo "use_pat=${use_pat}" >> "$GITHUB_OUTPUT"
+          echo "GHCR 目标：ghcr.io/${ghcr_owner}/${IMAGE_NAME}（跨命名空间 PAT：${use_pat}）"
+
+      - name: 准备 QEMU（arm64 模拟）
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: 准备 Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: 登录 GHCR（仓库内置令牌）
+        if: ${{ steps.repos.outputs.use_pat != 'true' }}
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 登录 GHCR（跨命名空间 PAT）
+        if: ${{ steps.repos.outputs.use_pat == 'true' }}
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ secrets.GHCR_USERNAME || github.actor }}
+          password: ${{ secrets.GHCR_TOKEN }}
+
+      - name: 登录 Docker Hub
+        if: ${{ env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != '' }}
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: 生成镜像标签与 OCI 元数据
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.repos.outputs.images }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=ref,event=branch
+            type=sha,format=short,prefix=sha-
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') || github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+          labels: |
+            org.opencontainers.image.title=CSES Cloud V3
+            org.opencontainers.image.description=CSES Cloud 智教云平台（Express 5 + Vue 3）
+            org.opencontainers.image.url=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ github.ref_name }}
+
+      - name: 构建并推送（linux/amd64 + linux/arm64）
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
+          build-args: |
+            VERSION=${{ steps.meta.outputs.version }}
+            REVISION=${{ github.sha }}
+            BUILD_DATE=${{ steps.buildmeta.outputs.build_date }}
+          cache-from: type=gha,scope=cses-cloud
+          cache-to: type=gha,mode=max,scope=cses-cloud
+          provenance: true
+
+      - name: 推送结果写入摘要
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          {
+            echo "### 已推送镜像"
+            echo ""
+            echo '```'
+            echo "${TAGS}"
+            echo '```'
+            echo ""
+            echo "拉取示例："
+            echo ""
+            echo '```bash'
+            echo "docker pull $(printf '%s\n' "${TAGS}" | head -n1)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

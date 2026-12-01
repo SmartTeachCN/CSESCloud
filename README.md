@@ -160,10 +160,53 @@ Restart=always
 WantedBy=multi-user.target
 ```
 
+## 容器部署（Docker / Docker Compose）
+
+镜像由 GitHub Actions 预构建（多架构 amd64 + arm64），推送到 GHCR 与 Docker Hub：
+
+```bash
+docker pull ghcr.io/smartteachcn/csescloud:latest
+
+docker run -d --name cses-cloud -p 8000:8000 \
+  -e TEMP_ADMIN_PASSWORD_HASH='<bcrypt 哈希>' \
+  -v cses-data:/app/data \
+  -v cses-exports:/app/exports \
+  ghcr.io/smartteachcn/csescloud:latest
+```
+
+或直接用仓库内的 compose 文件（默认拉 GHCR，`--build` 可本地构建）：
+
+```bash
+export TEMP_ADMIN_PASSWORD_HASH='<bcrypt 哈希>'
+docker compose up -d
+curl http://127.0.0.1:8000/api/system/health
+```
+
+要点：
+
+- 全部运行期状态在 `/app/data`（SQLite、会话、上传、导出、开发者中心文件），**必须挂持久卷**；
+  数据卷放在本地块存储上，SQLite 的 WAL 模式在网络盘（NFS/SMB）上不可靠；
+- SQLite 是单写者，**不要多副本共享同一个卷**，也不适合水平扩容；
+- 入口脚本会先修正挂载卷属主，再降权到 UID/GID 1000 运行；需要改运行身份时用
+  `CSES_UID` / `CSES_GID` 环境变量；
+- `UPDATE_SYNC_ENABLED` 在容器里应保持 `0`，升级统一走「拉新镜像 + 重建容器」；
+- 反向代理必须关闭 `proxy_buffering`（AI 助理走 SSE）。
+
+> **能否部署到无服务器（serverless）免费平台？** 纯函数型平台（Vercel / Netlify / Cloudflare Workers）
+> 不能直接跑：本项目依赖本地 SQLite 与本地文件系统，并且需要常驻进程与 SSE 长连接。
+> 平台的可行性对照、改造清单、Fly.io 免费额度部署示例与迁移步骤，见
+> [docs/部署与容器化.md](docs/部署与容器化.md)。
+
 ## CI/CD 与生产端同步
 
 - **CI**（`.github/workflows/ci.yml`）在 push 到 `V3` / `CSES-Cloud-V3` 分支或 PR 时自动执行：
   Node 22 + pnpm 10 → 服务端语法校验 → 安装依赖 → 构建前端 → 上传 `dist/` artifact。
+- **Docker**（`.github/workflows/docker.yml`）在 push / PR / 手动触发时构建镜像：
+  先起容器跑 `/api/system/health` 冒烟，通过后按 `linux/amd64,linux/arm64` 推送
+  **上游 GHCR**（`ghcr.io/smartteachcn/csescloud`，可用仓库变量 `GHCR_OWNER` 覆盖）
+  与 Docker Hub（需 `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`，未配置则跳过）。
+  在 fork 上运行且未配置 `Secrets.GHCR_TOKEN` 时，会自动回退到 fork 自己的命名空间。
+  标签含分支名、`sha-<短哈希>`、语义化版本与 `latest`。
 - **Release**（`.github/workflows/release.yml`）在 push `v*` 标签时产出可部署发布包并创建 GitHub Release：
   - `cses-cloud-v3-<tag 去 v>.tar.gz` / `cses-cloud-v3-<tag 去 v>.zip`：git 跟踪的源码 + 本次构建的 `dist/` + `build-info.json`（例如标签 `v3.0.0` → `cses-cloud-v3-3.0.0.tar.gz`）
   - `SHA256SUMS.txt`：上述产物的校验和（`sha256sum` 格式）

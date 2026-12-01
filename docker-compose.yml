@@ -1,0 +1,69 @@
+# CSES Cloud V3 · 单机 Docker Compose 部署
+#
+#   docker compose up -d                # 使用下面 image 指向的镜像
+#   docker compose up -d --build        # 本地源码构建（需要仓库 + Docker）
+#   docker compose logs -f
+#   docker compose down                 # 停止（数据保留在 cses-data 卷）
+#
+# 数据卷：cses-data → /app/data（SQLite、会话、上传、导出、更新备份）
+# 注意：换镜像升级时数据卷保留；删卷等同清库。
+
+services:
+  cses-cloud:
+    image: ${CSES_IMAGE:-ghcr.io/smartteachcn/csescloud:latest}
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        VERSION: ${CSES_VERSION:-dev}
+        REVISION: ${CSES_REVISION:-local}
+        BUILD_DATE: ${CSES_BUILD_DATE:-unknown}
+    container_name: cses-cloud
+    restart: unless-stopped
+    ports:
+      - "${CSES_PORT:-8000}:8000"
+    environment:
+      # ── 基础运行（容器内固定监听 8000，外部端口由上面的映射决定）──
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: "8000"
+      TZ: Asia/Shanghai
+      # ── 临时管理员（必须配置哈希，否则生产环境无法登录后台）──
+      # 生成：node -e "console.log(require('bcryptjs').hashSync('你的密码', 12))"
+      TEMP_ADMIN_ENABLED: ${TEMP_ADMIN_ENABLED:-1}
+      TEMP_ADMIN_USERNAME: ${TEMP_ADMIN_USERNAME:-admin}
+      TEMP_ADMIN_PASSWORD_HASH: ${TEMP_ADMIN_PASSWORD_HASH:-}
+      # ── 智教联盟 OAuth2 SSO（可选）──
+      ALLIANCE_OAUTH_ENABLED: ${ALLIANCE_OAUTH_ENABLED:-1}
+      ALLIANCE_OAUTH_CLIENT_ID: ${ALLIANCE_OAUTH_CLIENT_ID:-}
+      ALLIANCE_OAUTH_CLIENT_SECRET: ${ALLIANCE_OAUTH_CLIENT_SECRET:-}
+      ALLIANCE_OAUTH_REDIRECT_URI: ${ALLIANCE_OAUTH_REDIRECT_URI:-}
+      # ── AI 默认模型（密钥由管理后台配置或从环境变量注入）──
+      AI_DEFAULT_MODEL: ${AI_DEFAULT_MODEL:-DeepSeek}
+      # 容器内请保持关闭：更新走「拉新镜像」，进程内自我重启会随容器重建而丢失
+      UPDATE_SYNC_ENABLED: "0"
+    volumes:
+      - cses-data:/app/data
+      # 数据导出（/exports 静态目录）单独挂卷，容器重建后下载链接仍可用
+      - cses-exports:/app/exports
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "const http=require('http');const r=http.get({host:'127.0.0.1',port:process.env.PORT||8000,path:'/api/system/health',timeout:4000},(s)=>{let b='';s.on('data',c=>b+=c);s.on('end',()=>process.exit(s.statusCode===200?0:1))});r.on('error',()=>process.exit(1));r.on('timeout',()=>{r.destroy();process.exit(1)})"
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  cses-data:
+    name: cses-data
+  cses-exports:
+    name: cses-exports
